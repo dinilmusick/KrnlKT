@@ -1,14 +1,11 @@
 package com.dinilmusick.ultrstarmada.krnl
 
-data class KrnlError(
-    val code: String,
-    val message: String
-)
+import com.dinilmusick.ultrstarmada.gut.GutError
+import com.dinilmusick.ultrstarmada.gut.GutResult
+import com.dinilmusick.ultrstarmada.gut.GutStrings
 
-sealed class KrnlResult<out T> {
-    data class Ok<T>(val value: T) : KrnlResult<T>()
-    data class Err(val error: KrnlError) : KrnlResult<Nothing>()
-}
+typealias KrnlError = GutError
+typealias KrnlResult<T> = GutResult<T>
 
 enum class ServiceState {
     UNINITIALIZED,
@@ -27,89 +24,93 @@ data class StateTransition(
     val reason: String? = null
 )
 
-class ServiceLifecycle {
+class ServiceLifecycle(
+    private val telemetry: TelemetryController? = null
+) {
     var state: ServiceState = ServiceState.UNINITIALIZED
         private set
 
     private val _history = mutableListOf<StateTransition>()
     val history: List<StateTransition> get() = _history.toList()
 
-    fun initialize(): KrnlResult<ServiceState> = transition(
+    fun initialize(): GutResult<ServiceState> = transition(
         allowedFrom = setOf(ServiceState.UNINITIALIZED, ServiceState.STOPPED, ServiceState.FAILED),
         target = ServiceState.INITIALIZING,
         reason = "initialize"
     )
 
-    fun markReady(): KrnlResult<ServiceState> = transition(
+    fun markReady(): GutResult<ServiceState> = transition(
         allowedFrom = setOf(ServiceState.INITIALIZING),
         target = ServiceState.READY,
         reason = "ready"
     )
 
-    fun start(): KrnlResult<ServiceState> = transition(
+    fun start(): GutResult<ServiceState> = transition(
         allowedFrom = setOf(ServiceState.READY, ServiceState.STOPPED),
         target = ServiceState.STARTING,
         reason = "start"
-    ).let { res ->
-        if (res is KrnlResult.Ok) {
-            transition(setOf(ServiceState.STARTING), ServiceState.RUNNING, "running")
-        } else {
-            res
-        }
+    ).flatMap {
+        transition(setOf(ServiceState.STARTING), ServiceState.RUNNING, "running")
     }
 
-    fun stop(): KrnlResult<ServiceState> = transition(
+    fun stop(): GutResult<ServiceState> = transition(
         allowedFrom = setOf(ServiceState.RUNNING, ServiceState.STARTING, ServiceState.READY),
         target = ServiceState.STOPPING,
         reason = "stop"
-    ).let { res ->
-        if (res is KrnlResult.Ok) {
-            transition(setOf(ServiceState.STOPPING), ServiceState.STOPPED, "stopped")
-        } else {
-            res
-        }
+    ).flatMap {
+        transition(setOf(ServiceState.STOPPING), ServiceState.STOPPED, "stopped")
     }
 
-    fun restart(): KrnlResult<ServiceState> {
+    fun restart(): GutResult<ServiceState> {
         if (state == ServiceState.RUNNING) {
             val stopped = stop()
-            if (stopped is KrnlResult.Err) return stopped
+            if (stopped is GutResult.Err) return stopped
         }
         if (state != ServiceState.STOPPED && state != ServiceState.FAILED && state != ServiceState.READY) {
-            return KrnlResult.Err(
-                KrnlError("INVALID_TRANSITION", "Cannot restart from state $state")
+            return GutResult.Err(
+                GutError("INVALID_TRANSITION", "Cannot restart from state $state")
             )
         }
         if (state != ServiceState.READY) {
             val initRes = initialize()
-            if (initRes is KrnlResult.Err) return initRes
+            if (initRes is GutResult.Err) return initRes
             val readyRes = markReady()
-            if (readyRes is KrnlResult.Err) return readyRes
+            if (readyRes is GutResult.Err) return readyRes
         }
         return start()
     }
 
-    fun fail(reason: String): KrnlResult<ServiceState> {
+    fun fail(reason: String): GutResult<ServiceState> {
         val prev = state
         state = ServiceState.FAILED
         _history.add(StateTransition(prev, ServiceState.FAILED, reason))
-        return KrnlResult.Ok(state)
+        telemetry?.record(
+            event = "lifecycle.failed",
+            requiredLevel = TelemetryLevel.STANDARD,
+            attributes = mapOf("from" to prev.name, "to" to ServiceState.FAILED.name, "reason" to reason)
+        )
+        return GutResult.Ok(state)
     }
 
     private fun transition(
         allowedFrom: Set<ServiceState>,
         target: ServiceState,
         reason: String
-    ): KrnlResult<ServiceState> {
+    ): GutResult<ServiceState> {
         if (state !in allowedFrom) {
-            return KrnlResult.Err(
-                KrnlError("INVALID_TRANSITION", "Cannot transition from $state to $target")
+            return GutResult.Err(
+                GutError("INVALID_TRANSITION", "Cannot transition from $state to $target")
             )
         }
         val prev = state
         state = target
         _history.add(StateTransition(prev, target, reason))
-        return KrnlResult.Ok(state)
+        telemetry?.record(
+            event = "lifecycle.transition",
+            requiredLevel = TelemetryLevel.DETAILED,
+            attributes = mapOf("from" to prev.name, "to" to target.name, "reason" to reason)
+        )
+        return GutResult.Ok(state)
     }
 }
 
@@ -165,12 +166,12 @@ data class ServiceOperation(
 class ServiceRegistry {
     private val operations = linkedMapOf<String, ServiceOperation>()
 
-    fun register(operation: ServiceOperation): KrnlResult<ServiceOperation> {
-        if (operation.name.isBlank()) {
-            return KrnlResult.Err(KrnlError("INVALID_OPERATION", "Operation name must not be blank"))
+    fun register(operation: ServiceOperation): GutResult<ServiceOperation> {
+        if (GutStrings.isBlankOrEmpty(operation.name)) {
+            return GutResult.Err(GutError("INVALID_OPERATION", "Operation name must not be blank"))
         }
         operations[operation.name] = operation
-        return KrnlResult.Ok(operation)
+        return GutResult.Ok(operation)
     }
 
     fun unregister(name: String): Boolean = operations.remove(name) != null
